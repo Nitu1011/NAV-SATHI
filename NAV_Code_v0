@@ -1,0 +1,264 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+
+/* ================= OLED ================= */
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define SDA_PIN 20
+#define SCL_PIN 21
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+/* ================= BLE ================= */
+#define NAV_SERVICE_UUID "12345678-1234-1234-1234-1234567890AB"
+#define NAV_CHAR_UUID    "87654321-4321-4321-4321-BA0987654321"
+
+BLECharacteristic* navChar;
+bool bleConnected = false;
+
+/* ================= NAV ================= */
+enum TurnType {
+  NONE = 0,
+  STRAIGHT,
+  LEFT,
+  RIGHT,
+  SLIGHT_LEFT,
+  SLIGHT_RIGHT,
+  UTURN
+};
+
+bool hasNavData = false;
+TurnType turn = NONE;
+unsigned long distanceMeters = 0;  // use unsigned long for large distances
+
+/* ================= SAFE LAYOUT ================= */
+#define AX 32
+#define AY 44
+#define AL 18
+#define AH 5
+
+/* ================= BLE CALLBACKS ================= */
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer*) { bleConnected = true; }
+  void onDisconnect(BLEServer* server) {
+    bleConnected = false;
+    server->getAdvertising()->start();
+  }
+};
+
+class NavCharCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) {
+    String v = c->getValue();
+    if (v.length() < 1) return;
+
+    char t = v.charAt(0);
+
+    hasNavData = false;
+    turn = NONE;
+
+    // Parse distance correctly for large numbers
+    if (v.length() > 2) {
+      distanceMeters = v.substring(2).toInt();  // converts to long
+    } else {
+      distanceMeters = 0;
+    }
+
+    switch (t) {
+      case 'L': hasNavData = true; turn = LEFT; break;
+      case 'R': hasNavData = true; turn = RIGHT; break;
+      case 'l': hasNavData = true; turn = SLIGHT_LEFT; break;
+      case 'r': hasNavData = true; turn = SLIGHT_RIGHT; break;
+      case 'U': hasNavData = true; turn = UTURN; break;
+      case 'S': hasNavData = true; turn = STRAIGHT; break;
+      case 'N':
+      default: hasNavData = false; turn = NONE; break;
+    }
+  }
+};
+
+/* ================= THICK LINE ================= */
+void thickLine(int x1, int y1, int x2, int y2) {
+  display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+  display.drawLine(x1 + 1, y1, x2 + 1, y2, SSD1306_WHITE);
+}
+
+/* ================= ARROWS ================= */
+void arrowStraight() {
+  thickLine(AX, AY, AX, AY - AL);
+  display.fillTriangle(
+    AX, AY - AL - AH,
+    AX - AH, AY - AL,
+    AX + AH, AY - AL,
+    SSD1306_WHITE
+  );
+}
+
+// Curved Left Arrow
+void arrowLeft() {
+  thickLine(AX, AY, AX, AY - AL + 4); // vertical line
+  display.drawPixel(AX, AY - AL + 3, SSD1306_WHITE);
+  display.drawPixel(AX - 1, AY - AL + 2, SSD1306_WHITE);
+  display.drawPixel(AX - 2, AY - AL + 1, SSD1306_WHITE);
+  display.drawPixel(AX - 3, AY - AL, SSD1306_WHITE);
+  thickLine(AX - 3, AY - AL, AX - AL + 4, AY - AL); // horizontal line
+  display.fillTriangle(
+    AX - AL - AH, AY - AL,
+    AX - AL, AY - AL - AH,
+    AX - AL, AY - AL + AH,
+    SSD1306_WHITE
+  );
+}
+
+// Curved Right Arrow
+void arrowRight() {
+  thickLine(AX, AY, AX, AY - AL + 4); // vertical line
+  display.drawPixel(AX, AY - AL + 3, SSD1306_WHITE);
+  display.drawPixel(AX + 1, AY - AL + 2, SSD1306_WHITE);
+  display.drawPixel(AX + 2, AY - AL + 1, SSD1306_WHITE);
+  display.drawPixel(AX + 3, AY - AL, SSD1306_WHITE);
+  thickLine(AX + 3, AY - AL, AX + AL - 4, AY - AL); // horizontal line
+  display.fillTriangle(
+    AX + AL + AH, AY - AL,
+    AX + AL, AY - AL - AH,
+    AX + AL, AY - AL + AH,
+    SSD1306_WHITE
+  );
+}
+
+void arrowUTurn() {
+  thickLine(AX, AY, AX, AY - 12);
+  thickLine(AX, AY - 12, AX + 12, AY - 12);
+  thickLine(AX + 12, AY - 12, AX + 12, AY);
+  display.fillTriangle(
+    AX + 12, AY + AH,
+    AX + 12 - AH, AY,
+    AX + 12 + AH, AY,
+    SSD1306_WHITE
+  );
+}
+
+/* ================= TOP BAR ================= */
+void drawTopBarText() {
+  static uint8_t dots = 0;
+  static uint32_t t = 0;
+  if (millis() - t > 400) {
+    dots = (dots + 1) % 4;
+    t = millis();
+  }
+
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  if (bleConnected) {
+    display.print("BT: Connected");
+  } else {
+    display.print("BT: Searching");
+    for (int i = 0; i < dots; i++) display.print(".");
+  }
+}
+
+/* ================= BOTTOM TEXT ================= */
+void drawDirectionText() {
+  display.setTextSize(1);
+  display.setCursor(0, 56);
+
+  switch (turn) {
+    case LEFT:         display.print("Turn Left"); break;
+    case SLIGHT_LEFT:  display.print("Turn Slight Left"); break;
+    case RIGHT:        display.print("Turn Right"); break;
+    case SLIGHT_RIGHT: display.print("Turn Slight Right"); break;
+    case UTURN:        display.print("Take U-Turn"); break;
+    case STRAIGHT:     display.print("Go Straight"); break;
+    default:           display.print("Waiting route"); break;
+  }
+}
+
+/* ================= NAV UI ================= */
+void drawNavigation() {
+  if (!hasNavData) {
+    static uint8_t d = 0;
+    static uint32_t t = 0;
+    if (millis() - t > 400) {
+      d = (d + 1) % 4;
+      t = millis();
+    }
+    const char* msg[] = {
+      "Waiting for route",
+      "Waiting for route.",
+      "Waiting for route..",
+      "Waiting for route..."
+    };
+    display.setCursor(6, 40);
+    display.print(msg[d]);
+    return;
+  }
+
+  // Draw arrow
+  switch (turn) {
+    case LEFT:         arrowLeft(); break;
+    case SLIGHT_LEFT:  arrowLeft(); break;
+    case RIGHT:        arrowRight(); break;
+    case SLIGHT_RIGHT: arrowRight(); break;
+    case UTURN:        arrowUTurn(); break;
+    case STRAIGHT:     arrowStraight(); break;
+    default: arrowStraight(); break;
+  }
+
+  // Draw distance
+  if (distanceMeters >= 1000) {
+    float km = distanceMeters / 1000.0;
+    int kmInt = (int)km;
+    int kmDec = (int)(km * 10) % 10;  // first decimal digit
+
+    display.setTextSize(2);
+    display.setCursor(65, 20);
+    display.print(kmInt);
+    display.print(".");
+    display.print(kmDec);
+
+    display.setTextSize(2);
+    display.setCursor(65, 42);
+    display.print("km");
+  } else {
+    display.setTextSize(2);
+    display.setCursor(65, 20);
+    display.print(distanceMeters);
+
+    display.setTextSize(2);
+    display.setCursor(65, 42);
+    display.print("m");
+  }
+
+  drawDirectionText();
+}
+
+/* ================= SETUP ================= */
+void setup() {
+  Wire.begin(SDA_PIN, SCL_PIN);
+  display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  display.setTextColor(SSD1306_WHITE);
+
+  BLEDevice::init("NAV-HUB");
+  BLEServer* server = BLEDevice::createServer();
+  server->setCallbacks(new MyServerCallbacks());
+
+  BLEService* svc = server->createService(NAV_SERVICE_UUID);
+  navChar = svc->createCharacteristic(NAV_CHAR_UUID, BLECharacteristic::PROPERTY_WRITE);
+  navChar->setCallbacks(new NavCharCallbacks());
+  svc->start();
+
+  BLEDevice::getAdvertising()->addServiceUUID(NAV_SERVICE_UUID);
+  BLEDevice::getAdvertising()->start();
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  display.clearDisplay();
+  drawTopBarText();
+  drawNavigation();
+  display.display();
+  delay(80);
+}
